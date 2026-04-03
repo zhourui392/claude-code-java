@@ -1,8 +1,6 @@
-.gradle/
-build/
+target/
 *.class
 .idea/
 *.iml
 out/
-gradle-8.12/
 
