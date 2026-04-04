@@ -18,6 +18,10 @@
             <artifactId>claude-core</artifactId>
         </dependency>
         <dependency>
+            <groupId>com.claudecode</groupId>
+            <artifactId>claude-config</artifactId>
+        </dependency>
+        <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
         </dependency>

@@ -41,6 +41,9 @@ public class SettingsFile {
     @JsonProperty("systemPrompt")
     private String systemPrompt;
 
+    @JsonProperty("apiKeyHelper")
+    private String apiKeyHelper;
+
     public SettingsFile() {
     }
 
@@ -116,5 +119,13 @@ public class SettingsFile {
 
     public void setSystemPrompt(String systemPrompt) {
         this.systemPrompt = systemPrompt;
+    }
+
+    public String getApiKeyHelper() {
+        return apiKeyHelper;
+    }
+
+    public void setApiKeyHelper(String apiKeyHelper) {
+        this.apiKeyHelper = apiKeyHelper;
     }
 }
