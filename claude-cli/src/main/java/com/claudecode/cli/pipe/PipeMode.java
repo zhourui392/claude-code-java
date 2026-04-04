@@ -62,7 +62,7 @@ public class PipeMode {
     /**
      * Read all input from stdin.
      */
-    String readStdin() {
+    public String readStdin() {
         try {
             var reader = new BufferedReader(new InputStreamReader(inputStream, StandardCharsets.UTF_8));
             var sb = new StringBuilder();
