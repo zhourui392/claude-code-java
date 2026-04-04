@@ -20,7 +20,7 @@ class RetryPolicyTest {
     void retryOn429() {
         var policy = new RetryPolicy();
         var error = new ApiException("Rate limited", 429);
-        var decision = policy.shouldRetry(error, 0, 0);
+        var decision = policy.shouldRetry(error, 1, 0);
 
         assertThat(decision).isInstanceOf(RetryPolicy.RetryDecision.Retry.class);
         assertThat(((RetryPolicy.RetryDecision.Retry) decision).delayMs()).isGreaterThan(0);
@@ -30,7 +30,7 @@ class RetryPolicyTest {
     void retryOn529() {
         var policy = new RetryPolicy();
         var error = new ApiException("Overloaded", 529);
-        var decision = policy.shouldRetry(error, 0, 0);
+        var decision = policy.shouldRetry(error, 1, 0);
 
         assertThat(decision).isInstanceOf(RetryPolicy.RetryDecision.Retry.class);
     }
@@ -39,7 +39,7 @@ class RetryPolicyTest {
     void retryOn503() {
         var policy = new RetryPolicy();
         var error = new ApiException("Unavailable", 503);
-        var decision = policy.shouldRetry(error, 0, 0);
+        var decision = policy.shouldRetry(error, 1, 0);
 
         assertThat(decision).isInstanceOf(RetryPolicy.RetryDecision.Retry.class);
     }
@@ -48,16 +48,26 @@ class RetryPolicyTest {
     void noRetryOn400() {
         var policy = new RetryPolicy();
         var error = new ApiException("Bad request", 400);
-        var decision = policy.shouldRetry(error, 0, 0);
+        var decision = policy.shouldRetry(error, 1, 0);
 
         assertThat(decision).isInstanceOf(RetryPolicy.RetryDecision.NoRetry.class);
     }
 
     @Test
-    void noRetryOn401() {
+    void authRetryOn401() {
+        // 401 → clear API key cache → new client → retry
         var policy = new RetryPolicy();
         var error = new ApiException("Unauthorized", 401);
-        var decision = policy.shouldRetry(error, 0, 0);
+        var decision = policy.shouldRetry(error, 1, 0);
+
+        assertThat(decision).isInstanceOf(RetryPolicy.RetryDecision.AuthRetry.class);
+    }
+
+    @Test
+    void noRetryOn403() {
+        var policy = new RetryPolicy();
+        var error = new ApiException("Forbidden", 403);
+        var decision = policy.shouldRetry(error, 1, 0);
 
         assertThat(decision).isInstanceOf(RetryPolicy.RetryDecision.NoRetry.class);
     }
@@ -66,16 +76,17 @@ class RetryPolicyTest {
     void contextOverflowOn400PromptTooLong() {
         var policy = new RetryPolicy();
         var error = new ApiException("prompt is too long", 400);
-        var decision = policy.shouldRetry(error, 0, 0);
+        var decision = policy.shouldRetry(error, 1, 0);
 
         assertThat(decision).isInstanceOf(RetryPolicy.RetryDecision.ContextOverflow.class);
     }
 
     @Test
-    void maxRetriesExhausted() {
+    void maxRetriesExhausted_1Based() {
         var policy = new RetryPolicy(3, 3, new BackoffStrategy(), null);
         var error = new ApiException("Rate limited", 429);
-        var decision = policy.shouldRetry(error, 3, 0);
+        // attempt > maxRetries → no retry
+        var decision = policy.shouldRetry(error, 4, 0);
 
         assertThat(decision).isInstanceOf(RetryPolicy.RetryDecision.NoRetry.class);
         assertThat(((RetryPolicy.RetryDecision.NoRetry) decision).reason()).contains("Maximum retries");
@@ -83,22 +94,22 @@ class RetryPolicyTest {
 
     @Test
     void consecutive529FallbackTrigger() {
-        var policy = new RetryPolicy(10, 2, new BackoffStrategy(), "claude-3-haiku");
+        var policy = new RetryPolicy(10, 3, new BackoffStrategy(), "claude-3-haiku");
         var error = new ApiException("Overloaded", 529);
 
-        // First 2 consecutive 529s should retry
-        var decision1 = policy.shouldRetry(error, 0, 1);
+        // consecutive529Count=1, internal newCount=2 < maxConsecutive529(3) → retry
+        var decision1 = policy.shouldRetry(error, 1, 1);
         assertThat(decision1).isInstanceOf(RetryPolicy.RetryDecision.Retry.class);
 
-        // 3rd consecutive 529 should trigger fallback (count > maxConsecutive529)
-        var decision2 = policy.shouldRetry(error, 1, 2);
+        // consecutive529Count=2, internal newCount=3 >= maxConsecutive529(3) → fallback
+        var decision2 = policy.shouldRetry(error, 2, 2);
         assertThat(decision2).isInstanceOf(RetryPolicy.RetryDecision.Fallback.class);
         assertThat(((RetryPolicy.RetryDecision.Fallback) decision2).model()).isEqualTo("claude-3-haiku");
     }
 
     @Test
     void consecutive529WithoutFallbackModelRetries() {
-        var policy = new RetryPolicy(10, 2, new BackoffStrategy(), null);
+        var policy = new RetryPolicy(10, 3, new BackoffStrategy(), null);
         var error = new ApiException("Overloaded", 529);
 
         // Without fallback model, keeps retrying even after consecutive 529s
@@ -107,18 +118,18 @@ class RetryPolicyTest {
     }
 
     @Test
-    void backoffDelayIncrease() {
-        var backoff = new BackoffStrategy(1000, 60000, 0.0); // no jitter
+    void backoffDelayIncrease_1Based() {
+        var backoff = new BackoffStrategy(500, 32000, 0.0); // no jitter, TS defaults
         var policy = new RetryPolicy(10, 3, backoff, null);
 
         var error = new ApiException("Rate limited", 429);
-        var d0 = (RetryPolicy.RetryDecision.Retry) policy.shouldRetry(error, 0, 0);
         var d1 = (RetryPolicy.RetryDecision.Retry) policy.shouldRetry(error, 1, 0);
         var d2 = (RetryPolicy.RetryDecision.Retry) policy.shouldRetry(error, 2, 0);
+        var d3 = (RetryPolicy.RetryDecision.Retry) policy.shouldRetry(error, 3, 0);
 
-        assertThat(d0.delayMs()).isEqualTo(1000);
-        assertThat(d1.delayMs()).isEqualTo(2000);
-        assertThat(d2.delayMs()).isEqualTo(4000);
+        assertThat(d1.delayMs()).isEqualTo(500);  // 500 * 2^0
+        assertThat(d2.delayMs()).isEqualTo(1000); // 500 * 2^1
+        assertThat(d3.delayMs()).isEqualTo(2000); // 500 * 2^2
     }
 
     @Test
@@ -130,9 +141,25 @@ class RetryPolicyTest {
             case RetryPolicy.RetryDecision.NoRetry n -> "no:" + n.reason();
             case RetryPolicy.RetryDecision.Fallback f -> "fallback:" + f.model();
             case RetryPolicy.RetryDecision.ContextOverflow c -> "overflow:" + c.reason();
+            case RetryPolicy.RetryDecision.AuthRetry a -> "auth:" + a.reason();
         };
 
         assertThat(result).isEqualTo("retry:1000");
+    }
+
+    @Test
+    void authRetryDecisionPatternMatching() {
+        RetryPolicy.RetryDecision decision = RetryPolicy.RetryDecision.authRetry("API key expired");
+
+        String result = switch (decision) {
+            case RetryPolicy.RetryDecision.Retry r -> "retry";
+            case RetryPolicy.RetryDecision.NoRetry n -> "no";
+            case RetryPolicy.RetryDecision.Fallback f -> "fallback";
+            case RetryPolicy.RetryDecision.ContextOverflow c -> "overflow";
+            case RetryPolicy.RetryDecision.AuthRetry a -> "auth:" + a.reason();
+        };
+
+        assertThat(result).isEqualTo("auth:API key expired");
     }
 
     @Test
@@ -151,5 +178,15 @@ class RetryPolicyTest {
     void nullBackoffUsesDefault() {
         var policy = new RetryPolicy(10, 3, null, null);
         assertThat(policy.getBackoff()).isNotNull();
+    }
+
+    @Test
+    void retryOn5xxErrors() {
+        var policy = new RetryPolicy();
+        var error500 = new ApiException("Internal error", 500);
+        var error502 = new ApiException("Bad gateway", 502);
+
+        assertThat(policy.shouldRetry(error500, 1, 0)).isInstanceOf(RetryPolicy.RetryDecision.Retry.class);
+        assertThat(policy.shouldRetry(error502, 1, 0)).isInstanceOf(RetryPolicy.RetryDecision.Retry.class);
     }
 }

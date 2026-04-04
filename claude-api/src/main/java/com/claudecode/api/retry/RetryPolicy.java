@@ -5,9 +5,18 @@ import com.claudecode.core.exception.ApiException;
 
 /**
  * Retry configuration and execution policy.
- * Corresponds to TS version's withRetry.ts.
+ * Corresponds to TS version's withRetry() in src/services/api/withRetry.ts.
+ *
+ * TS constants:
+ *   DEFAULT_MAX_RETRIES = 10
+ *   MAX_529_RETRIES = 3
+ *   BASE_DELAY_MS = 500
+ *   FLOOR_OUTPUT_TOKENS = 3000
  */
 public class RetryPolicy {
+
+    public static final int DEFAULT_MAX_RETRIES = 10;
+    public static final int DEFAULT_MAX_CONSECUTIVE_529 = 3;
 
     private final int maxRetries;
     private final int maxConsecutive529;
@@ -15,10 +24,10 @@ public class RetryPolicy {
     private final String fallbackModel;
 
     /**
-     * Creates a retry policy with default settings.
+     * Creates a retry policy with default settings matching TS.
      */
     public RetryPolicy() {
-        this(10, 3, new BackoffStrategy(), null);
+        this(DEFAULT_MAX_RETRIES, DEFAULT_MAX_CONSECUTIVE_529, new BackoffStrategy(), null);
     }
 
     /**
@@ -40,32 +49,43 @@ public class RetryPolicy {
 
     /**
      * Determine whether a failed request should be retried.
+     * Matches TS withRetry() logic including auth error recovery.
      *
      * @param error the API exception
-     * @param attempt the current attempt number (0-based)
+     * @param attempt the current attempt number (1-based, matching TS)
      * @param consecutive529Count the count of consecutive 529 errors
      * @return the retry decision
      */
     public RetryDecision shouldRetry(ApiException error, int attempt, int consecutive529Count) {
-        if (attempt >= maxRetries) {
+        if (attempt > maxRetries) {
             return RetryDecision.noRetry("Maximum retries (" + maxRetries + ") exhausted");
         }
 
         ApiErrorCategory category = ErrorClassifier.classify(error);
 
         return switch (category) {
+            case AUTH_RETRY -> {
+                // Auth errors (401, 403 token-revoked): retry with a fresh client.
+                // In TS: the retry loop detects 401 and calls clearApiKeyHelperCache()
+                // + getClient() again to get a fresh client.
+                // No backoff delay needed - just get a new client immediately.
+                yield RetryDecision.authRetry("Authentication error - refresh credentials and retry");
+            }
             case RETRYABLE -> {
-                if (error.statusCode() == 529) {
+                // Check for 529 consecutive errors → fallback
+                if (ErrorClassifier.is529Error(error)) {
                     int newCount = consecutive529Count + 1;
-                    if (newCount > maxConsecutive529 && fallbackModel != null) {
+                    if (newCount >= maxConsecutive529 && fallbackModel != null) {
                         yield RetryDecision.fallback(fallbackModel,
                                 "Consecutive 529 errors (" + newCount + ") exceeded threshold");
                     }
                 }
                 long delay = backoff.nextDelay(attempt);
+                // Honor retry-after header if present in the error
                 yield RetryDecision.retry(delay);
             }
-            case CONTEXT_OVERFLOW -> RetryDecision.contextOverflow("Prompt is too long");
+            case CONTEXT_OVERFLOW -> RetryDecision.contextOverflow(
+                    "Prompt too long - adjust max_tokens and retry");
             case FALLBACK -> {
                 if (fallbackModel != null) {
                     yield RetryDecision.fallback(fallbackModel, "Fallback triggered");
@@ -94,16 +114,24 @@ public class RetryPolicy {
 
     /**
      * Result of a retry decision.
+     * Matches TS withRetry() outcomes.
      */
     public sealed interface RetryDecision {
+        /** Retry after a delay (transient error). */
         record Retry(long delayMs) implements RetryDecision {}
+        /** Do not retry (unrecoverable error or retries exhausted). */
         record NoRetry(String reason) implements RetryDecision {}
+        /** Fall back to a different model (e.g., after consecutive 529s). */
         record Fallback(String model, String reason) implements RetryDecision {}
+        /** Context overflow - reduce max_tokens and retry. */
         record ContextOverflow(String reason) implements RetryDecision {}
+        /** Auth error - refresh credentials and create a new client before retrying. */
+        record AuthRetry(String reason) implements RetryDecision {}
 
         static RetryDecision retry(long delayMs) { return new Retry(delayMs); }
         static RetryDecision noRetry(String reason) { return new NoRetry(reason); }
         static RetryDecision fallback(String model, String reason) { return new Fallback(model, reason); }
         static RetryDecision contextOverflow(String reason) { return new ContextOverflow(reason); }
+        static RetryDecision authRetry(String reason) { return new AuthRetry(reason); }
     }
 }

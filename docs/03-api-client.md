@@ -5,22 +5,23 @@
 多 Provider API 客户端，支持流式响应处理、重试与降级。对应 TS 版 `src/services/api/` 目录。
 
 **对应原始文件：**
-- `src/services/api/claude.ts` (~126K lines) — 核心 API 客户端
-- `src/services/api/client.ts` — 客户端工厂
-- `src/services/api/withRetry.ts` — 重试逻辑
+- `src/services/api/claude.ts` (~126K lines) — 核心 API 客户端（queryModel、paramsFromContext）
+- `src/services/api/client.ts` — 客户端工厂（getAnthropicClient），内联各 Provider 的认证逻辑
+- `src/services/api/withRetry.ts` — 重试逻辑（含认证错误恢复、fast mode 降级、529 处理）
 - `src/services/api/errors.ts` — 错误处理
-- `src/utils/model/providers.ts` — Provider 配置
+- `src/utils/auth.ts` — 认证管理（API key 多源解析）
+- `src/utils/model/providers.ts` — Provider 类型检测
 
 ## 2. Package Structure
 
 ```
 com.claudecode.api/
 ├── ClaudeApiClient.java          # 主 API 客户端
-├── ApiClientFactory.java         # 多 Provider 客户端工厂
+├── ApiClientFactory.java         # 多 Provider 客户端工厂（对应 getAnthropicClient）
 │
 ├── request/
 │   ├── MessageRequest.java       # API 请求构建
-│   ├── MessageRequestBuilder.java # Builder pattern
+│   ├── MessageRequestBuilder.java # Builder pattern（对应 paramsFromContext）
 │   ├── SystemPromptBuilder.java  # System prompt 构建
 │   ├── ToolSchema.java           # Tool → API schema 转换
 │   └── BetaHeaders.java         # Beta feature headers
@@ -33,37 +34,271 @@ com.claudecode.api/
 │   └── ContentBlockAccumulator.java # 内容块累积器
 │
 ├── retry/
-│   ├── RetryPolicy.java          # 重试策略
-│   ├── RetryContext.java         # 重试上下文
-│   ├── ErrorClassifier.java      # 错误分类器
-│   └── BackoffStrategy.java     # 退避策略
+│   ├── RetryPolicy.java          # 重试策略（对应 withRetry）
+│   ├── BackoffStrategy.java      # 退避策略
+│   └── ErrorClassifier.java      # 错误分类器（含认证错误识别）
 │
 ├── provider/
 │   ├── ApiProviderStrategy.java  # Provider 策略接口
-│   ├── AnthropicDirectProvider.java  # Anthropic 直连
-│   ├── BedrockProvider.java      # AWS Bedrock
-│   ├── VertexProvider.java       # Google Vertex
-│   └── FoundryProvider.java      # Azure Foundry
-│
-├── auth/
-│   ├── AuthProvider.java         # 认证提供者接口
-│   ├── ApiKeyAuth.java           # API Key 认证
-│   ├── OAuthAuth.java            # OAuth 认证
-│   ├── AwsAuth.java              # AWS STS 认证
-│   └── GcpAuth.java              # GCP OAuth 认证
+│   ├── AnthropicDirectProvider.java  # Anthropic 直连（API key）
+│   ├── BedrockProvider.java      # AWS Bedrock（AWS STS 或 Bearer Token）
+│   ├── VertexProvider.java       # Google Vertex（GCP 凭证）
+│   └── FoundryProvider.java      # Azure Foundry（Azure AD 或 API key）
 │
 └── error/
     ├── ApiError.java             # API 错误基类
-    ├── ApiErrorCategory.java     # 错误分类枚举
-    ├── RateLimitError.java       # 429 限流
-    ├── OverloadError.java        # 529 过载
-    ├── ContextOverflowError.java # 上下文溢出
-    └── AuthenticationError.java  # 认证错误
+    ├── ApiErrorCategory.java     # 错误分类枚举（含 AUTH_RETRY）
+    ├── CannotRetryError.java     # 重试耗尽错误
+    └── FallbackTriggeredError.java # 降级触发错误
 ```
+
+注意：TS 版没有独立的 `auth/` 包。认证逻辑分布在：
+- `client.ts` 的 `getAnthropicClient()` 中（各 Provider 内联认证）
+- `auth.ts` 中（API key 多源解析）
+- `withRetry.ts` 中（认证错误恢复）
 
 ## 3. Key Designs
 
-### 3.1 ClaudeApiClient
+### 3.1 认证体系
+
+仅支持 API key 认证。TS 版的认证逻辑嵌入在客户端创建流程中，不是独立抽象。
+
+#### 3.1.1 API Key 解析
+
+```java
+/**
+ * API key 来源优先级（对应 TS getAnthropicApiKeyWithSource）：
+ * 1. ANTHROPIC_API_KEY 环境变量
+ * 2. File descriptor（CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR）
+ * 3. apiKeyHelper（settings.json 中配置的外部命令）
+ * 4. config 文件中存储的 key
+ */
+public class AuthResolver {
+
+    public record ApiKeyResolution(String key, ApiKeySource source) {}
+
+    public enum ApiKeySource {
+        ANTHROPIC_API_KEY,     // 环境变量
+        API_KEY_HELPER,        // apiKeyHelper 外部命令
+        LOGIN_MANAGED_KEY,     // /login 写入的 key
+        NONE
+    }
+}
+```
+
+### 3.2 客户端工厂
+
+```java
+/**
+ * 多 Provider 客户端工厂。
+ * 对应 TS 版 getAnthropicClient()（src/services/api/client.ts）。
+ *
+ * TS 实现是一个函数，根据环境变量分支创建不同 SDK 客户端：
+ * - CLAUDE_CODE_USE_BEDROCK → AnthropicBedrock
+ * - CLAUDE_CODE_USE_VERTEX  → AnthropicVertex
+ * - CLAUDE_CODE_USE_FOUNDRY → AnthropicFoundry
+ * - 否则                    → Anthropic（直连）
+ *
+ * 每个分支内联处理各自的认证逻辑，不共享认证抽象。
+ */
+public class ApiClientFactory {
+
+    /**
+     * 创建 API 客户端。
+     * 每次重试时可能重新创建（401/403 认证错误后刷新凭证）。
+     */
+    public ApiProviderStrategy createProvider(ProviderConfig config) {
+        return switch (config.provider()) {
+            case FIRST_PARTY -> createDirectProvider(config);
+            case BEDROCK -> createBedrockProvider(config);
+            case VERTEX -> createVertexProvider(config);
+            case FOUNDRY -> createFoundryProvider(config);
+        };
+    }
+
+    /**
+     * Anthropic 直连。
+     * 认证方式：API key（ANTHROPIC_API_KEY 环境变量或其他来源）。
+     */
+    private ApiProviderStrategy createDirectProvider(ProviderConfig config) {
+        return new AnthropicDirectProvider(
+            config.apiKey(),
+            config.apiUrl(),
+            config.customHeaders()
+        );
+    }
+}
+```
+
+### 3.3 各 Provider 认证详解
+
+#### Anthropic 直连（FIRST_PARTY）
+
+```java
+/**
+ * Anthropic 直连 Provider。
+ * 对应 TS 版 client.ts getAnthropicClient()。
+ *
+ * 认证：API key（通过 x-api-key header）
+ */
+public class AnthropicDirectProvider implements ApiProviderStrategy {
+    private final String apiKey;
+    private final String baseUrl;
+    private final Map<String, String> defaultHeaders;
+
+    @Override
+    public Object createClient(int attempt) {
+        var config = new HashMap<String, Object>();
+        config.put("apiKey", apiKey);
+        config.put("baseUrl", baseUrl);
+        config.put("headers", buildHeaders());
+        config.put("maxRetries", 0);    // 手动重试（RetryPolicy 管理）
+        config.put("timeoutSeconds", 600);
+        return config;
+    }
+
+    /**
+     * 构建请求 headers。
+     * 对应 TS 版 defaultHeaders 构建（client.ts 第 105-116 行）。
+     */
+    private Map<String, String> buildHeaders() {
+        var headers = new HashMap<>(defaultHeaders);
+        headers.put("x-app", "cli");
+        headers.put("x-client-request-id", UUID.randomUUID().toString());
+        // TS 还包含：
+        // - X-Claude-Code-Session-Id
+        // - x-claude-remote-container-id (远程会话)
+        // - x-claude-remote-session-id (远程会话)
+        // - x-client-app (SDK 消费者标识)
+        // - x-anthropic-additional-protection (可选)
+        return headers;
+    }
+}
+```
+
+#### AWS Bedrock
+
+```java
+/**
+ * AWS Bedrock Provider。
+ * 对应 TS 版 client.ts 第 153-189 行。
+ *
+ * 认证方式（3 种，按优先级）：
+ * 1. Bearer Token：AWS_BEARER_TOKEN_BEDROCK 环境变量
+ *    → skipAuth=true + Authorization: Bearer header
+ * 2. AWS STS 凭证：通过 refreshAndGetAwsCredentials() 获取
+ *    → awsAccessKey + awsSecretKey + awsSessionToken
+ * 3. 跳过认证：CLAUDE_CODE_SKIP_BEDROCK_AUTH=true（测试/代理场景）
+ *    → skipAuth=true
+ *
+ * Region 选择：
+ * - 默认使用 AWS_REGION 或 AWS_DEFAULT_REGION（默认 us-east-1）
+ * - 小模型可用 ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION 覆盖
+ *
+ * 凭证刷新：
+ * - TS 版在 withRetry 中检测 Bedrock 认证错误（CredentialsProviderError 或 403）
+ * - 触发 clearAwsCredentialsCache() 后创建新客户端
+ */
+public class BedrockProvider implements ApiProviderStrategy {
+    private final String region;
+    private final String bearerToken;      // AWS_BEARER_TOKEN_BEDROCK
+    private final AwsCredentials credentials; // STS 凭证
+
+    @Override
+    public Object createClient(int attempt) {
+        var config = new HashMap<String, Object>();
+        config.put("region", region);
+        if (bearerToken != null) {
+            config.put("skipAuth", true);
+            config.put("authorizationHeader", "Bearer " + bearerToken);
+        } else if (credentials != null) {
+            config.put("awsAccessKey", credentials.accessKeyId());
+            config.put("awsSecretKey", credentials.secretAccessKey());
+            config.put("awsSessionToken", credentials.sessionToken());
+        }
+        return config;
+    }
+}
+```
+
+#### Google Vertex AI
+
+```java
+/**
+ * Google Vertex AI Provider。
+ * 对应 TS 版 client.ts 第 221-297 行。
+ *
+ * 认证：
+ * - 通过 google-auth-library 的 GoogleAuth 获取 GCP 凭证
+ * - scope: https://www.googleapis.com/auth/cloud-platform
+ * - 跳过认证：CLAUDE_CODE_SKIP_VERTEX_AUTH=true（测试/代理场景）
+ *
+ * Project ID 解析优先级：
+ * 1. GCLOUD_PROJECT / GOOGLE_CLOUD_PROJECT 环境变量
+ * 2. GOOGLE_APPLICATION_CREDENTIALS 中的 project_id
+ * 3. gcloud CLI config
+ * 4. ANTHROPIC_VERTEX_PROJECT_ID（备用，防止 12s metadata server 超时）
+ *
+ * Region 选择（逐模型指定）：
+ * - VERTEX_REGION_CLAUDE_3_5_HAIKU / VERTEX_REGION_CLAUDE_HAIKU_4_5 等
+ * - CLOUD_ML_REGION（全局默认）
+ * - 回退 us-east5
+ *
+ * 凭证刷新：
+ * - TS 版 refreshGcpCredentialsIfNeeded() 在创建客户端前检查凭证过期
+ * - withRetry 中检测 Vertex 认证错误（google-auth-library 异常 或 401）
+ * - 触发 clearGcpCredentialsCache() 后创建新客户端
+ */
+public class VertexProvider implements ApiProviderStrategy {
+    private final String region;
+    private final String projectId;
+
+    @Override
+    public Object createClient(int attempt) {
+        var config = new HashMap<String, Object>();
+        config.put("region", region);
+        config.put("projectId", projectId);
+        return config;
+    }
+}
+```
+
+#### Azure Foundry
+
+```java
+/**
+ * Azure Foundry Provider。
+ * 对应 TS 版 client.ts 第 191-219 行。
+ *
+ * 认证方式（2 种）：
+ * 1. API key：ANTHROPIC_FOUNDRY_API_KEY 环境变量（SDK 自动读取）
+ * 2. Azure AD：通过 DefaultAzureCredential + getBearerTokenProvider
+ *    → scope: https://cognitiveservices.azure.com/.default
+ * 3. 跳过认证：CLAUDE_CODE_SKIP_FOUNDRY_AUTH=true（测试/代理场景）
+ *
+ * Endpoint：
+ * - ANTHROPIC_FOUNDRY_RESOURCE → https://{resource}.services.ai.azure.com/anthropic/v1/messages
+ * - 或 ANTHROPIC_FOUNDRY_BASE_URL 直接指定
+ */
+public class FoundryProvider implements ApiProviderStrategy {
+    private final String apiKey;
+    private final AzureAdTokenProvider tokenProvider;
+
+    @Override
+    public Object createClient(int attempt) {
+        var config = new HashMap<String, Object>();
+        if (apiKey != null) {
+            config.put("apiKey", apiKey);
+        }
+        if (tokenProvider != null) {
+            config.put("azureADTokenProvider", tokenProvider);
+        }
+        return config;
+    }
+}
+```
+
+### 3.4 ClaudeApiClient
 
 ```java
 public class ClaudeApiClient {
@@ -106,7 +341,7 @@ public class ClaudeApiClient {
 }
 ```
 
-### 3.2 MessageRequest Builder
+### 3.5 MessageRequest Builder
 
 ```java
 public class MessageRequestBuilder {
@@ -158,7 +393,7 @@ public class MessageRequestBuilder {
 }
 ```
 
-### 3.3 Streaming Event Processing
+### 3.6 Streaming Event Processing
 
 ```java
 /**
@@ -282,86 +517,190 @@ public class ContentBlockAccumulator {
 }
 ```
 
-### 3.4 Retry Policy
+### 3.7 重试策略
 
 ```java
 /**
  * 重试策略。
- * 对应 TS 版 src/services/api/withRetry.ts。
+ * 对应 TS 版 src/services/api/withRetry.ts 的 withRetry()。
+ *
+ * TS 常量：
+ *   DEFAULT_MAX_RETRIES = 10
+ *   MAX_529_RETRIES = 3
+ *   BASE_DELAY_MS = 500
+ *   FLOOR_OUTPUT_TOKENS = 3000
+ *
+ * TS 重试逻辑核心：
+ * 1. 认证错误恢复：401 → 清除 API key 缓存 → 创建新客户端 → 重试
+ * 2. 429/529/503 → 指数退避重试
+ * 3. 连续 529 → 达到 MAX_529_RETRIES 后触发模型降级（FallbackTriggeredError）
+ * 4. 400 context overflow → 减小 max_tokens 后重试
+ * 5. Fast mode 降级：429/529 时根据 retry-after 决定是等待还是切换到标准速度
+ * 6. AWS/GCP 凭证错误 → 清除凭证缓存 → 创建新客户端 → 重试
  */
 public class RetryPolicy {
-    private final int maxRetries;                    // default: 10
-    private final int maxConsecutive529;              // default: 3
+
+    public static final int DEFAULT_MAX_RETRIES = 10;
+    public static final int DEFAULT_MAX_CONSECUTIVE_529 = 3;
+    public static final long BASE_DELAY_MS = 500;
+
+    private final int maxRetries;
+    private final int maxConsecutive529;
     private final BackoffStrategy backoff;
-    private final String fallbackModel;              // 降级模型
+    private final String fallbackModel;
 
     /**
      * 带重试的执行。
      * 使用 Iterator 模拟 AsyncGenerator（可在重试等待期间 yield 状态消息）。
+     *
+     * 重试循环关键行为（匹配 TS withRetry）：
+     * - 首次请求或认证错误后：重新创建客户端
+     * - 401 → clearApiKeyHelperCache() → 新客户端
+     * - Bedrock 认证错误（CredentialsProviderError 或 403）→ clearAwsCredentialsCache() → 新客户端
+     * - Vertex 认证错误（google-auth-library 异常 或 401）→ clearGcpCredentialsCache() → 新客户端
+     * - 重试间 yield SystemAPIErrorMessage 向 UI 报告重试状态
      */
     public <T> RetryIterator<T> executeWithRetry(
             RetryableOperation<T> operation) {
 
         return new RetryIterator<>() {
-            private int attempt = 0;
+            private int attempt = 1;     // 1-based, matching TS
             private int consecutive529 = 0;
 
             @Override
             public T execute() throws ApiException {
-                while (attempt <= maxRetries) {
+                Object client = null;
+                ApiException lastError = null;
+
+                while (attempt <= maxRetries + 1) {
+                    // 认证错误后需要创建新客户端（对应 TS: if (client === null || 401/403/...)）
+                    boolean needNewClient = (client == null)
+                        || (lastError != null && isAuthError(lastError))
+                        || (lastError != null && isCloudAuthError(lastError));
+
+                    if (needNewClient) {
+                        // 如果是 401/403，先刷新 token
+                        if (lastError != null) {
+                            handleAuthErrorRefresh(lastError);
+                        }
+                        client = createFreshClient(attempt);
+                    }
+
                     try {
                         return operation.apply(attempt++);
                     } catch (ApiException e) {
-                        var category = ErrorClassifier.classify(e);
-                        switch (category) {
-                            case RETRYABLE -> {
-                                if (e.statusCode() == 529) consecutive529++;
-                                if (consecutive529 > maxConsecutive529 && fallbackModel != null) {
-                                    throw new FallbackTriggeredError(fallbackModel, e);
-                                }
-                                long delay = backoff.nextDelay(attempt, e);
-                                yieldRetryMessage(attempt, delay, e);
-                                Thread.sleep(delay);
+                        lastError = e;
+                        var decision = shouldRetry(e, attempt - 1, consecutive529);
+
+                        switch (decision) {
+                            case RetryDecision.AuthRetry a -> {
+                                // 不需要延迟，直接用新客户端重试
                             }
-                            case CONTEXT_OVERFLOW -> {
-                                // 尝试减小 max_tokens 后重试
+                            case RetryDecision.Retry r -> {
+                                if (ErrorClassifier.is529Error(e)) consecutive529++;
+                                yieldRetryMessage(attempt - 1, r.delayMs(), e);
+                                Thread.sleep(r.delayMs());
+                            }
+                            case RetryDecision.ContextOverflow co -> {
+                                // 减小 max_tokens 后重试（不增加 attempt 计数）
                                 adjustMaxTokens(e);
                             }
-                            case UNRECOVERABLE -> throw e;
+                            case RetryDecision.Fallback f -> {
+                                throw new FallbackTriggeredError(f.model(), e);
+                            }
+                            case RetryDecision.NoRetry n -> {
+                                throw new CannotRetryError(e);
+                            }
                         }
                     }
                 }
-                throw new MaxRetriesExceeded(maxRetries);
+                throw new CannotRetryError(lastError);
             }
         };
     }
 }
+```
 
+#### 3.7.1 错误分类
+
+```java
 /**
  * 错误分类器。
- * 对应 TS 版 categorizeRetryableAPIError()。
+ * 对应 TS 版 shouldRetry() + is529Error() + isBedrockAuthError() + isVertexAuthError()。
+ *
+ * 关键行为：
+ * - 401 是 AUTH_RETRY（清除 API key 缓存后创建新客户端重试）
+ * - 408 (timeout) 和 409 (lock timeout) 是可重试的
+ * - TS 还检查 x-should-retry header（服务端指示）
  */
 public class ErrorClassifier {
     public static ApiErrorCategory classify(ApiException error) {
         return switch (error.statusCode()) {
             case 429, 529, 503 -> ApiErrorCategory.RETRYABLE;
-            case 400 -> {
-                if (isContextOverflow(error)) yield ApiErrorCategory.CONTEXT_OVERFLOW;
-                else yield ApiErrorCategory.UNRECOVERABLE;
-            }
-            case 401, 403 -> ApiErrorCategory.UNRECOVERABLE;
-            default -> ApiErrorCategory.UNRECOVERABLE;
+            case 401 -> ApiErrorCategory.AUTH_RETRY;
+            case 403 -> ApiErrorCategory.UNRECOVERABLE;
+            case 400 -> isContextOverflow(error) ?
+                    ApiErrorCategory.CONTEXT_OVERFLOW :
+                    ApiErrorCategory.UNRECOVERABLE;
+            case 408, 409 -> ApiErrorCategory.RETRYABLE;
+            default -> error.statusCode() >= 500 ?
+                    ApiErrorCategory.RETRYABLE :
+                    ApiErrorCategory.UNRECOVERABLE;
         };
     }
 
-    private static boolean isContextOverflow(ApiException error) {
-        return error.getMessage() != null &&
-               error.getMessage().contains("prompt is too long");
+    /** 529 判断也需检查消息体（SDK 有时丢失状态码） */
+    public static boolean is529Error(ApiException error) {
+        return error.statusCode() == 529 ||
+            (error.getMessage() != null &&
+             error.getMessage().contains("\"type\":\"overloaded_error\""));
+    }
+}
+
+/**
+ * 错误分类枚举。
+ */
+public enum ApiErrorCategory {
+    RETRYABLE,          // 暂时性错误，可直接重试（429, 529, 503, 408, 409, 5xx）
+    AUTH_RETRY,         // 认证错误，清除 API key 缓存后重试（401）
+    FALLBACK,           // 需降级到备选模型
+    UNRECOVERABLE,      // 不可恢复（大多数 400, 403）
+    CONTEXT_OVERFLOW    // 上下文溢出（400 with context overflow message）
+}
+```
+
+#### 3.7.2 退避策略
+
+```java
+/**
+ * 退避策略。
+ * 匹配 TS 版 getRetryDelay()：
+ *   BASE_DELAY_MS = 500
+ *   maxDelayMs = 32000 (默认)
+ *   jitter = additive only: Math.random() * 0.25 * baseDelay
+ *   attempt 是 1-based
+ *
+ * 公式：
+ *   baseDelay = min(500 * 2^(attempt-1), 32000)
+ *   jitter = random() * 0.25 * baseDelay
+ *   delay = baseDelay + jitter
+ *
+ * 注意：TS 还支持 retry-after header 覆盖延迟时间
+ */
+public class BackoffStrategy {
+    private static final long DEFAULT_BASE_DELAY_MS = 500;   // TS: BASE_DELAY_MS
+    private static final long DEFAULT_MAX_DELAY_MS = 32_000; // TS: maxDelayMs
+
+    public long nextDelay(int attempt) {
+        long exponentialDelay = DEFAULT_BASE_DELAY_MS * (1L << (attempt - 1));
+        long delay = Math.min(exponentialDelay, DEFAULT_MAX_DELAY_MS);
+        long jitter = (long) (Math.random() * 0.25 * delay);
+        return delay + jitter;
     }
 }
 ```
 
-### 3.5 Provider Strategy
+### 3.8 Provider Strategy
 
 ```java
 public interface ApiProviderStrategy {
@@ -374,55 +713,9 @@ public interface ApiProviderStrategy {
     /** 额外的 beta headers */
     default Set<String> additionalBetas() { return Set.of(); }
 }
-
-/**
- * Anthropic 直连 Provider。
- */
-public class AnthropicDirectProvider implements ApiProviderStrategy {
-    private final String apiKey;
-    private final String baseUrl;
-    private final Map<String, String> defaultHeaders;
-
-    @Override
-    public AnthropicClient createClient(int attempt) {
-        return AnthropicClient.builder()
-            .apiKey(apiKey)
-            .baseUrl(baseUrl)
-            .defaultHeaders(buildHeaders())
-            .maxRetries(0)    // 手动重试
-            .timeout(Duration.ofSeconds(600))
-            .build();
-    }
-
-    private Map<String, String> buildHeaders() {
-        var headers = new HashMap<>(defaultHeaders);
-        headers.put("x-app", "cli");
-        headers.put("X-Claude-Code-Session-Id", SessionState.current().sessionId().toString());
-        headers.put("x-client-request-id", UUID.randomUUID().toString());
-        return headers;
-    }
-}
-
-/**
- * AWS Bedrock Provider。
- */
-public class BedrockProvider implements ApiProviderStrategy {
-    private final String region;
-    private final AwsCredentials credentials;
-
-    @Override
-    public AnthropicBedrockClient createClient(int attempt) {
-        return AnthropicBedrockClient.builder()
-            .region(region)
-            .credentials(credentials)
-            .build();
-    }
-}
-
-// VertexProvider, FoundryProvider 类似
 ```
 
-### 3.6 Stream Watchdog
+### 3.9 Stream Watchdog
 
 ```java
 /**
@@ -465,9 +758,55 @@ public class StreamWatchdog implements AutoCloseable {
 }
 ```
 
-## 4. TDD Test Plan
+## 4. 环境变量参考
 
-### 4.1 Unit Tests
+对应 TS 版 client.ts 顶部注释（第 33-71 行）。
+
+### Direct API
+| 环境变量 | 说明 |
+|---------|------|
+| `ANTHROPIC_API_KEY` | API key（直连认证） |
+| `ANTHROPIC_AUTH_TOKEN` | 外部 Bearer token |
+| `ANTHROPIC_BASE_URL` | 自定义 API base URL |
+| `ANTHROPIC_CUSTOM_HEADERS` | 自定义 headers（换行分隔，`Name: Value` 格式） |
+
+### AWS Bedrock
+| 环境变量 | 说明 |
+|---------|------|
+| `CLAUDE_CODE_USE_BEDROCK` | 启用 Bedrock provider |
+| `AWS_REGION` / `AWS_DEFAULT_REGION` | AWS region（默认 us-east-1） |
+| `ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION` | 小模型专用 region 覆盖 |
+| `AWS_BEARER_TOKEN_BEDROCK` | Bedrock API key（Bearer Token 认证） |
+| `CLAUDE_CODE_SKIP_BEDROCK_AUTH` | 跳过认证（测试场景） |
+
+### Google Vertex AI
+| 环境变量 | 说明 |
+|---------|------|
+| `CLAUDE_CODE_USE_VERTEX` | 启用 Vertex provider |
+| `ANTHROPIC_VERTEX_PROJECT_ID` | GCP project ID |
+| `CLOUD_ML_REGION` | GCP region（全局默认） |
+| `VERTEX_REGION_CLAUDE_*` | 逐模型指定 region |
+| `GOOGLE_APPLICATION_CREDENTIALS` | GCP 凭证文件路径 |
+| `CLAUDE_CODE_SKIP_VERTEX_AUTH` | 跳过认证（测试场景） |
+
+### Azure Foundry
+| 环境变量 | 说明 |
+|---------|------|
+| `CLAUDE_CODE_USE_FOUNDRY` | 启用 Foundry provider |
+| `ANTHROPIC_FOUNDRY_RESOURCE` | Azure 资源名 |
+| `ANTHROPIC_FOUNDRY_BASE_URL` | 自定义 base URL |
+| `ANTHROPIC_FOUNDRY_API_KEY` | Foundry API key |
+| `CLAUDE_CODE_SKIP_FOUNDRY_AUTH` | 跳过认证（测试场景） |
+
+### 通用
+| 环境变量 | 说明 |
+|---------|------|
+| `API_TIMEOUT_MS` | 请求超时（毫秒，默认 600000） |
+| `CLAUDE_CODE_MAX_RETRIES` | 最大重试次数（默认 10） |
+
+## 5. TDD Test Plan
+
+### 5.1 Unit Tests
 
 ```
 MessageRequestBuilderTest
@@ -509,22 +848,40 @@ RetryPolicyTest
 ├── testRetryOn429
 ├── testRetryOn529
 ├── testRetryOn503
+├── testRetryOn408Timeout
+├── testRetryOn409LockTimeout
+├── testAuthRetryOn401
+├── testAuthRetryOn403TokenRevoked
+├── testNoRetryOn403Other
 ├── testNoRetryOn400
-├── testNoRetryOn401
 ├── testMaxRetriesExhausted
 ├── testConsecutive529FallbackTrigger
-├── testBackoffDelayIncrease
 ├── testContextOverflowAdjustsMaxTokens
-└── testRetryYieldsStatusMessages
+├── testRetryYieldsStatusMessages
+└── test529DetectionByMessageContent
+
+BackoffStrategyTest
+├── testDefaultBaseDelay500ms
+├── testDefaultMaxDelay32s
+├── testExponentialGrowth
+├── testAdditiveOnlyJitter
+├── test1BasedAttemptNumber
+└── testMaxDelayNotExceeded
 
 ErrorClassifierTest
 ├── testClassify429AsRetryable
 ├── testClassify529AsRetryable
 ├── testClassify503AsRetryable
-├── testClassify400AsUnrecoverable
+├── testClassify408AsRetryable
+├── testClassify409AsRetryable
+├── testClassify5xxAsRetryable
+├── testClassify401AsAuthRetry
+├── testClassify403AsUnrecoverable
 ├── testClassify400ContextOverflow
-├── testClassify401AsUnrecoverable
-└── testClassifyUnknownAsUnrecoverable
+├── testClassify400AsUnrecoverable
+├── testIs529ErrorByStatusCode
+├── testIs529ErrorByMessageContent
+└── testIs529ErrorByMessageContent
 
 StreamWatchdogTest
 ├── testNormalChunkFlow (no timeout)
@@ -534,19 +891,31 @@ StreamWatchdogTest
 └── testCloseStopsScheduler
 
 AnthropicDirectProviderTest
-├── testCreateClient
+├── testCreateClientWithApiKey
 ├── testDefaultHeaders
-├── testSessionIdHeader
 ├── testRequestIdHeader
 └── testCustomBaseUrl
 
 BedrockProviderTest
-├── testCreateClientWithRegion
-├── testAwsCredentials
-└── testBetaHeadersInExtraBody
+├── testCreateClientWithStsCredentials
+├── testCreateClientWithBearerToken
+├── testCreateClientSkipAuth
+└── testRegionConfig
+
+VertexProviderTest
+├── testCreateClientWithGcpAuth
+├── testCreateClientSkipAuth
+├── testProjectIdResolution
+└── testRegionPerModel
+
+FoundryProviderTest
+├── testCreateClientWithApiKey
+├── testCreateClientWithAzureAd
+├── testCreateClientSkipAuth
+└── testResourceToEndpoint
 ```
 
-### 4.2 Integration Tests
+### 5.2 Integration Tests
 
 ```
 ClaudeApiClientIntegrationTest (使用 WireMock 模拟 API)
@@ -566,8 +935,10 @@ ClaudeApiClientIntegrationTest (使用 WireMock 模拟 API)
 │   (非流式调用验证)
 ├── testStreamMessageTimeout
 │   (模拟 90s 无响应触发 watchdog)
-└── testStreamMessageAuthError
-    (401 后不重试，直接失败)
+├── testStreamMessageAuthError401
+│   (401 后清除 API key 缓存 → 新客户端 → 重试 → 成功)
+└── testStreamMessageAuth403Unrecoverable
+    (403 → 不重试，直接失败)
 
 SseParsingIntegrationTest
 ├── testParseRealSseResponse
@@ -579,7 +950,7 @@ SseParsingIntegrationTest
     (部分损坏的 SSE 流优雅处理)
 ```
 
-### 4.3 Contract Tests
+### 5.3 Contract Tests
 
 ```
 ApiProviderContractTest (每个 Provider 都必须满足)
@@ -589,25 +960,28 @@ ApiProviderContractTest (每个 Provider 都必须满足)
 └── testTimeoutConfigured
 ```
 
-### 4.4 Verification Methods
+### 5.4 Verification Methods
 
 | Verification | Method | Tool |
 |-------------|--------|------|
 | **SSE 解析正确性** | 录制真实 API 响应作为 test fixture | WireMock recording |
 | **重试行为** | 参数化测试覆盖所有错误码 | @ParameterizedTest |
+| **认证错误恢复** | 模拟 401→清除缓存→重试流程 | WireMock |
 | **流式事件顺序** | 状态机测试验证事件转换 | JUnit + AssertJ |
 | **JSON 累积** | 模拟分片 JSON delta | 手动构造测试数据 |
 | **Provider 兼容性** | Contract test 对每个 Provider | Abstract test class |
 | **并发安全** | 多线程流式消费 | JUnit + CountDownLatch |
 | **超时行为** | 注入人为延迟验证 watchdog | ScheduledExecutor mock |
 
-### 4.5 Acceptance Criteria
+### 5.5 Acceptance Criteria
 
 - [ ] 可成功调用 Anthropic API 并解析流式响应
+- [ ] 支持 API key 认证
+- [ ] 401 认证错误后自动清除 API key 缓存并重试
 - [ ] tool_use 的分片 JSON 正确累积并解析
-- [ ] 429/529/503 错误正确重试（含退避）
-- [ ] 连续 529 后正确触发 fallback 降级
+- [ ] 429/529/503 错误正确重试（含退避，BASE_DELAY=500ms, maxDelay=32s）
+- [ ] 连续 529 后正确触发 fallback 降级（阈值=3）
 - [ ] 400 prompt_too_long 正确识别为 CONTEXT_OVERFLOW
 - [ ] Stream watchdog 在 90s 无响应后正确触发超时
-- [ ] 支持 Anthropic/Bedrock/Vertex 三种 Provider
+- [ ] 支持 Anthropic/Bedrock/Vertex/Foundry 四种 Provider 的各自认证
 - [ ] 重试期间可向上层报告状态消息

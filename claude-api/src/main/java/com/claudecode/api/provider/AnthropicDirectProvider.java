@@ -5,8 +5,10 @@ import com.claudecode.core.provider.ApiProvider;
 import java.util.*;
 
 /**
- * Anthropic direct API provider (stub implementation).
- * Does not depend on the actual Anthropic SDK - uses abstractions.
+ * Anthropic direct API provider.
+ * Matches TS src/services/api/client.ts getAnthropicClient() for firstParty provider.
+ *
+ * Authentication: API key only (via ANTHROPIC_API_KEY env, keychain, apiKeyHelper, or file descriptor).
  */
 public class AnthropicDirectProvider implements ApiProviderStrategy {
 
@@ -14,10 +16,20 @@ public class AnthropicDirectProvider implements ApiProviderStrategy {
     private final String baseUrl;
     private final Map<String, String> defaultHeaders;
 
+    /**
+     * Creates a provider with API key authentication.
+     */
     public AnthropicDirectProvider(String apiKey) {
         this(apiKey, "https://api.anthropic.com", Map.of());
     }
 
+    /**
+     * Creates a provider with API key authentication and custom settings.
+     *
+     * @param apiKey API key (required)
+     * @param baseUrl API base URL
+     * @param customHeaders additional headers
+     */
     public AnthropicDirectProvider(String apiKey, String baseUrl, Map<String, String> customHeaders) {
         this.apiKey = Objects.requireNonNull(apiKey, "apiKey must not be null");
         this.baseUrl = baseUrl != null ? baseUrl : "https://api.anthropic.com";
@@ -32,7 +44,7 @@ public class AnthropicDirectProvider implements ApiProviderStrategy {
         config.put("apiKey", apiKey);
         config.put("baseUrl", baseUrl);
         config.put("headers", buildHeaders());
-        config.put("maxRetries", 0); // manual retry
+        config.put("maxRetries", 0); // manual retry via RetryPolicy
         config.put("timeoutSeconds", 600);
         config.put("attempt", attempt);
         return Collections.unmodifiableMap(config);
@@ -64,6 +76,7 @@ public class AnthropicDirectProvider implements ApiProviderStrategy {
 
     /**
      * Build the full set of headers for a request.
+     * Matches TS defaultHeaders in getAnthropicClient().
      */
     public Map<String, String> buildHeaders() {
         var headers = new LinkedHashMap<>(defaultHeaders);

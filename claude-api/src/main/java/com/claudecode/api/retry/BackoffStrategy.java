@@ -14,10 +14,11 @@ public class BackoffStrategy {
 
     /**
      * Creates a backoff strategy with default settings.
-     * Base delay: 1s, max delay: 60s, jitter: 0.25
+     * Base delay: 500ms, max delay: 32s, jitter: 0.25
+     * Matches TS version: BASE_DELAY_MS = 500, maxDelayMs = 32000
      */
     public BackoffStrategy() {
-        this(1000, 60_000, 0.25);
+        this(500, 32_000, 0.25);
     }
 
     /**
@@ -37,22 +38,23 @@ public class BackoffStrategy {
     }
 
     /**
-     * Calculate the delay for the given attempt number (0-based).
+     * Calculate the delay for the given attempt number (1-based, matching TS).
+     * TS formula: baseDelay = min(BASE_DELAY_MS * 2^(attempt-1), maxDelayMs)
+     *             jitter = random() * 0.25 * baseDelay  (additive only, not bidirectional)
+     *             return baseDelay + jitter
      *
-     * @param attempt the attempt number (0-based)
+     * @param attempt the attempt number (1-based, matching TS withRetry)
      * @return the delay in milliseconds
      */
     public long nextDelay(int attempt) {
-        // Exponential backoff: base * 2^attempt
-        long exponentialDelay = baseDelayMs * (1L << Math.min(attempt, 20));
+        // Exponential backoff: base * 2^(attempt-1), matching TS 1-based attempts
+        long exponentialDelay = baseDelayMs * (1L << Math.min(Math.max(attempt - 1, 0), 20));
         long delay = Math.min(exponentialDelay, maxDelayMs);
 
-        // Apply jitter
+        // Apply additive-only jitter (matching TS: Math.random() * 0.25 * baseDelay)
         if (jitterFactor > 0) {
-            long jitterRange = (long) (delay * jitterFactor);
-            long jitter = ThreadLocalRandom.current().nextLong(-jitterRange, jitterRange + 1);
-            delay = Math.max(baseDelayMs, delay + jitter);
-            delay = Math.min(delay, maxDelayMs);
+            long jitterAmount = (long) (ThreadLocalRandom.current().nextDouble() * jitterFactor * delay);
+            delay = delay + jitterAmount;
         }
 
         return delay;
@@ -61,11 +63,11 @@ public class BackoffStrategy {
     /**
      * Calculate the delay without jitter (deterministic, for testing).
      *
-     * @param attempt the attempt number (0-based)
+     * @param attempt the attempt number (1-based)
      * @return the delay in milliseconds without jitter
      */
     public long nextDelayNoJitter(int attempt) {
-        long exponentialDelay = baseDelayMs * (1L << Math.min(attempt, 20));
+        long exponentialDelay = baseDelayMs * (1L << Math.min(Math.max(attempt - 1, 0), 20));
         return Math.min(exponentialDelay, maxDelayMs);
     }
 

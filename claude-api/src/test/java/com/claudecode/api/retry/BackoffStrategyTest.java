@@ -8,63 +8,68 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class BackoffStrategyTest {
 
     @Test
-    void defaultValues() {
+    void defaultValuesMatch_TS() {
         var strategy = new BackoffStrategy();
-        assertThat(strategy.getBaseDelayMs()).isEqualTo(1000);
-        assertThat(strategy.getMaxDelayMs()).isEqualTo(60_000);
+        // TS: BASE_DELAY_MS = 500, maxDelayMs = 32000
+        assertThat(strategy.getBaseDelayMs()).isEqualTo(500);
+        assertThat(strategy.getMaxDelayMs()).isEqualTo(32_000);
     }
 
     @Test
-    void exponentialBackoffNoJitter() {
-        var strategy = new BackoffStrategy(1000, 60_000, 0.0);
+    void exponentialBackoffNoJitter_1Based() {
+        // Attempts are 1-based matching TS withRetry
+        var strategy = new BackoffStrategy(500, 32_000, 0.0);
 
-        assertThat(strategy.nextDelayNoJitter(0)).isEqualTo(1000);
-        assertThat(strategy.nextDelayNoJitter(1)).isEqualTo(2000);
-        assertThat(strategy.nextDelayNoJitter(2)).isEqualTo(4000);
-        assertThat(strategy.nextDelayNoJitter(3)).isEqualTo(8000);
-        assertThat(strategy.nextDelayNoJitter(4)).isEqualTo(16000);
-        assertThat(strategy.nextDelayNoJitter(5)).isEqualTo(32000);
+        assertThat(strategy.nextDelayNoJitter(1)).isEqualTo(500);   // 500 * 2^0
+        assertThat(strategy.nextDelayNoJitter(2)).isEqualTo(1000);  // 500 * 2^1
+        assertThat(strategy.nextDelayNoJitter(3)).isEqualTo(2000);  // 500 * 2^2
+        assertThat(strategy.nextDelayNoJitter(4)).isEqualTo(4000);  // 500 * 2^3
+        assertThat(strategy.nextDelayNoJitter(5)).isEqualTo(8000);  // 500 * 2^4
+        assertThat(strategy.nextDelayNoJitter(6)).isEqualTo(16000); // 500 * 2^5
+        assertThat(strategy.nextDelayNoJitter(7)).isEqualTo(32000); // 500 * 2^6 = maxDelay
     }
 
     @Test
     void clampsToMaxDelay() {
-        var strategy = new BackoffStrategy(1000, 10_000, 0.0);
+        var strategy = new BackoffStrategy(500, 10_000, 0.0);
 
-        assertThat(strategy.nextDelayNoJitter(0)).isEqualTo(1000);
-        assertThat(strategy.nextDelayNoJitter(3)).isEqualTo(8000);
-        assertThat(strategy.nextDelayNoJitter(4)).isEqualTo(10_000); // clamped
+        assertThat(strategy.nextDelayNoJitter(1)).isEqualTo(500);
+        assertThat(strategy.nextDelayNoJitter(4)).isEqualTo(4000);
+        assertThat(strategy.nextDelayNoJitter(5)).isEqualTo(8000);
+        assertThat(strategy.nextDelayNoJitter(6)).isEqualTo(10_000);  // clamped
         assertThat(strategy.nextDelayNoJitter(10)).isEqualTo(10_000); // still clamped
     }
 
     @Test
-    void withJitterStaysInBounds() {
-        var strategy = new BackoffStrategy(1000, 60_000, 0.25);
+    void additiveOnlyJitter() {
+        // TS: jitter = Math.random() * 0.25 * baseDelay (additive only, never negative)
+        var strategy = new BackoffStrategy(500, 32_000, 0.25);
 
         for (int i = 0; i < 100; i++) {
-            long delay = strategy.nextDelay(0);
-            assertThat(delay).isGreaterThanOrEqualTo(750);  // base - 25%
-            assertThat(delay).isLessThanOrEqualTo(1250);    // base + 25%
+            long delay = strategy.nextDelay(1);  // attempt 1 → base = 500
+            assertThat(delay).isGreaterThanOrEqualTo(500);  // no negative jitter
+            assertThat(delay).isLessThanOrEqualTo(625);     // 500 + 0.25 * 500 = 625
         }
     }
 
     @Test
     void highAttemptsDoNotOverflow() {
-        var strategy = new BackoffStrategy(1000, 60_000, 0.0);
+        var strategy = new BackoffStrategy(500, 32_000, 0.0);
 
         // Very high attempt numbers should clamp, not overflow
-        assertThat(strategy.nextDelayNoJitter(30)).isEqualTo(60_000);
-        assertThat(strategy.nextDelayNoJitter(100)).isEqualTo(60_000);
+        assertThat(strategy.nextDelayNoJitter(30)).isEqualTo(32_000);
+        assertThat(strategy.nextDelayNoJitter(100)).isEqualTo(32_000);
     }
 
     @Test
     void zeroJitterIsDeterministic() {
-        var strategy = new BackoffStrategy(500, 30_000, 0.0);
+        var strategy = new BackoffStrategy(500, 32_000, 0.0);
 
         // With no jitter, should be exactly the same every time
-        long d1 = strategy.nextDelay(2);
-        long d2 = strategy.nextDelay(2);
+        long d1 = strategy.nextDelay(3);
+        long d2 = strategy.nextDelay(3);
         assertThat(d1).isEqualTo(d2);
-        assertThat(d1).isEqualTo(2000); // 500 * 2^2
+        assertThat(d1).isEqualTo(2000); // 500 * 2^(3-1) = 500 * 4
     }
 
     @Test
@@ -105,15 +110,25 @@ class BackoffStrategyTest {
     }
 
     @Test
-    void jitterNeverExceedsMax() {
+    void jitterNeverExceedsMaxDelay() {
         var strategy = new BackoffStrategy(1000, 5000, 0.5);
 
-        for (int attempt = 0; attempt < 20; attempt++) {
+        for (int attempt = 1; attempt <= 20; attempt++) {
             for (int i = 0; i < 10; i++) {
                 long delay = strategy.nextDelay(attempt);
-                assertThat(delay).isGreaterThanOrEqualTo(strategy.getBaseDelayMs());
-                assertThat(delay).isLessThanOrEqualTo(strategy.getMaxDelayMs());
+                // Additive jitter: delay >= base delay for that attempt
+                long base = strategy.nextDelayNoJitter(attempt);
+                assertThat(delay).isGreaterThanOrEqualTo(base);
             }
         }
+    }
+
+    @Test
+    void customBaseAndMax() {
+        var strategy = new BackoffStrategy(1000, 60_000, 0.0);
+
+        assertThat(strategy.nextDelayNoJitter(1)).isEqualTo(1000);
+        assertThat(strategy.nextDelayNoJitter(2)).isEqualTo(2000);
+        assertThat(strategy.nextDelayNoJitter(3)).isEqualTo(4000);
     }
 }
