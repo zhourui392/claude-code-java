@@ -11,15 +11,16 @@ import java.util.Map;
  */
 public final class ModelResolver {
 
-    private static final Map<String, String> ALIASES = Map.of(
-            "opus", "claude-opus-4-6-20250514",
-            "sonnet", "claude-sonnet-4-6-20250605",
-            "haiku", "claude-haiku-4-5-20251001",
-            "best", "claude-opus-4-6-20250514"
+    // Model IDs from TS src/utils/model/configs.ts
+    private static final Map<String, String> ALIASES = Map.ofEntries(
+            Map.entry("opus", "claude-opus-4-6"),
+            Map.entry("sonnet", "claude-sonnet-4-6"),
+            Map.entry("haiku", "claude-haiku-4-5-20251001"),
+            Map.entry("best", "claude-opus-4-6")
     );
 
-    /** Default model if none specified. */
-    public static final String DEFAULT_MODEL = "claude-sonnet-4-6-20250605";
+    /** Default model if none specified (matches TS getDefaultSonnetModel for firstParty). */
+    public static final String DEFAULT_MODEL = "claude-sonnet-4-6";
 
     private ModelResolver() {}
 

@@ -43,7 +43,7 @@ class ModelCommandTest {
     void testShowCurrentModel() {
         modelCommand.execute("", context);
         String output = outputBuffer.toString();
-        assertThat(output).contains("Current model: claude-sonnet-4-20250514");
+        assertThat(output).contains("Current model: claude-sonnet-4-6");
     }
 
     @Test
@@ -57,7 +57,7 @@ class ModelCommandTest {
     void testChangeModel() {
         modelCommand.execute("claude-opus-4-20250514", context);
         String output = outputBuffer.toString();
-        assertThat(output).contains("Model changed from claude-sonnet-4-20250514 to claude-opus-4-20250514");
+        assertThat(output).contains("Model changed from claude-sonnet-4-6 to claude-opus-4-20250514");
     }
 
     @Test
@@ -77,7 +77,7 @@ class ModelCommandTest {
     @Test
     void testNullInitialModelUsesDefault() {
         var cmd = new ModelCommand(null);
-        assertThat(cmd.getCurrentModel()).isEqualTo("claude-sonnet-4-20250514");
+        assertThat(cmd.getCurrentModel()).isEqualTo("claude-sonnet-4-6");
     }
 
     @Test

@@ -8,11 +8,11 @@ public class ModelCommand implements SlashCommand {
     private String currentModel;
 
     public ModelCommand() {
-        this.currentModel = "claude-sonnet-4-20250514";
+        this.currentModel = "claude-sonnet-4-6";
     }
 
     public ModelCommand(String initialModel) {
-        this.currentModel = initialModel != null ? initialModel : "claude-sonnet-4-20250514";
+        this.currentModel = initialModel != null ? initialModel : "claude-sonnet-4-6";
     }
 
     @Override

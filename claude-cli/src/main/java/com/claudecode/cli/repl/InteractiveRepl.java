@@ -30,7 +30,7 @@ import org.jline.terminal.TerminalBuilder;
 public class InteractiveRepl {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    private static final String DEFAULT_MODEL = "claude-sonnet-4-20250514";
+    private static final String DEFAULT_MODEL = "claude-sonnet-4-6";
 
     private final ClaudeApiClient apiClient;
     private final SessionState sessionState;

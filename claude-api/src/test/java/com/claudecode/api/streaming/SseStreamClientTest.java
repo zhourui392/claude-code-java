@@ -24,7 +24,7 @@ class SseStreamClientTest {
         text.put("text", "Hello");
 
         MessageRequest request = new MessageRequestBuilder()
-                .model("claude-sonnet-4-20250514")
+                .model("claude-sonnet-4-6")
                 .addMessage(userMsg)
                 .maxTokens(1024)
                 .build();
@@ -32,7 +32,7 @@ class SseStreamClientTest {
         String body = client.buildRequestBody(request);
 
         assertThat(body).contains("\"stream\":true");
-        assertThat(body).contains("\"model\":\"claude-sonnet-4-20250514\"");
+        assertThat(body).contains("\"model\":\"claude-sonnet-4-6\"");
         assertThat(body).contains("\"max_tokens\":1024");
         assertThat(body).contains("Hello");
     }
@@ -47,7 +47,7 @@ class SseStreamClientTest {
         content.addObject().put("type", "text").put("text", "Hi");
 
         MessageRequest request = new MessageRequestBuilder()
-                .model("claude-sonnet-4-20250514")
+                .model("claude-sonnet-4-6")
                 .addMessage(userMsg)
                 .systemPrompt("You are a helpful assistant.")
                 .maxTokens(512)
@@ -67,7 +67,7 @@ class SseStreamClientTest {
         userMsg.putArray("content").addObject().put("type", "text").put("text", "Hi");
 
         MessageRequest request = new MessageRequestBuilder()
-                .model("claude-sonnet-4-20250514")
+                .model("claude-sonnet-4-6")
                 .addMessage(userMsg)
                 .maxTokens(512)
                 .build();
@@ -91,7 +91,7 @@ class SseStreamClientTest {
         tool.putObject("input_schema").put("type", "object");
 
         MessageRequest request = new MessageRequestBuilder()
-                .model("claude-sonnet-4-20250514")
+                .model("claude-sonnet-4-6")
                 .addMessage(userMsg)
                 .addTool(tool)
                 .maxTokens(512)
