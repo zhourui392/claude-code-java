@@ -44,6 +44,15 @@ public class SettingsFile {
     @JsonProperty("apiKeyHelper")
     private String apiKeyHelper;
 
+    @JsonProperty("env")
+    private Map<String, String> env;
+
+    @JsonProperty("includeCoAuthoredBy")
+    private Boolean includeCoAuthoredBy;
+
+    @JsonProperty("skipDangerousModePermissionPrompt")
+    private Boolean skipDangerousModePermissionPrompt;
+
     public SettingsFile() {
     }
 
@@ -127,5 +136,29 @@ public class SettingsFile {
 
     public void setApiKeyHelper(String apiKeyHelper) {
         this.apiKeyHelper = apiKeyHelper;
+    }
+
+    public Map<String, String> getEnv() {
+        return env;
+    }
+
+    public void setEnv(Map<String, String> env) {
+        this.env = env;
+    }
+
+    public Boolean getIncludeCoAuthoredBy() {
+        return includeCoAuthoredBy;
+    }
+
+    public void setIncludeCoAuthoredBy(Boolean includeCoAuthoredBy) {
+        this.includeCoAuthoredBy = includeCoAuthoredBy;
+    }
+
+    public Boolean getSkipDangerousModePermissionPrompt() {
+        return skipDangerousModePermissionPrompt;
+    }
+
+    public void setSkipDangerousModePermissionPrompt(Boolean skipDangerousModePermissionPrompt) {
+        this.skipDangerousModePermissionPrompt = skipDangerousModePermissionPrompt;
     }
 }

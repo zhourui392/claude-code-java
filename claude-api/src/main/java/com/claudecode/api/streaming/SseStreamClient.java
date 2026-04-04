@@ -77,8 +77,14 @@ public class SseStreamClient {
                 .header("Content-Type", "application/json")
                 .header("Accept", "text/event-stream")
                 .header("anthropic-version", API_VERSION)
-                .header("x-api-key", provider.getApiKey())
                 .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+
+        // Set auth header based on mode (matches TS configureApiKeyHeaders)
+        if (provider.getAuthMode() == AnthropicDirectProvider.AuthMode.BEARER_TOKEN) {
+            requestBuilder.header("Authorization", "Bearer " + provider.getApiKey());
+        } else {
+            requestBuilder.header("x-api-key", provider.getApiKey());
+        }
 
         // Add provider headers
         headers.forEach(requestBuilder::header);

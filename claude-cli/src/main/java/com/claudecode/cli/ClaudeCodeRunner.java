@@ -1,20 +1,30 @@
 package com.claudecode.cli;
 
 import com.claudecode.api.ClaudeApiClient;
-import com.claudecode.api.auth.ApiKeyResolver;
-import com.claudecode.api.auth.ApiKeyResolver.ApiKeyResolution;
+import com.claudecode.api.MessageRequestBuilder;
 import com.claudecode.api.provider.AnthropicDirectProvider;
+import com.claudecode.api.provider.AnthropicDirectProvider.AuthMode;
 import com.claudecode.api.retry.RetryPolicy;
+import com.claudecode.api.streaming.StreamEvent;
 import com.claudecode.cli.pipe.PipeMode;
 import com.claudecode.cli.repl.InteractiveRepl;
+import com.claudecode.config.SettingsEnvLoader;
+import com.claudecode.core.model.ModelResolver;
 import com.claudecode.session.state.SessionState;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.nio.file.Path;
+import java.util.Map;
 
 /**
  * Bootstrap and initialization logic for the CLI.
- * Creates SessionState, resolves API key, creates API client,
- * and runs the appropriate mode (pipe or interactive).
+ *
+ * Initialization order (matches TS bootstrap):
+ * 1. Load settings.json env section and merge with real environment
+ * 2. Resolve credential: ANTHROPIC_API_KEY → ANTHROPIC_AUTH_TOKEN → apiKeyHelper → config
+ * 3. Determine auth mode and base URL
+ * 4. Resolve model (alias or full ID)
+ * 5. Create API client and run
  */
 public class ClaudeCodeRunner {
 
@@ -34,37 +44,88 @@ public class ClaudeCodeRunner {
             // 2. Initialize session
             SessionState state = SessionState.create(workDir);
 
-            // 3. Resolve API key
-            ApiKeyResolver resolver = new ApiKeyResolver();
-            ApiKeyResolution resolution = resolver.resolve();
+            // 3. Load settings.json env (merges with real env)
+            SettingsEnvLoader env = new SettingsEnvLoader();
 
-            if (!resolution.hasKey()) {
-                System.err.println("No API key found. Set ANTHROPIC_API_KEY environment variable,");
-                System.err.println("or configure apiKeyHelper in ~/.claude/settings.json,");
-                System.err.println("or set primaryApiKey in ~/.claude.json");
+            // 4. Resolve credential and auth mode
+            // Priority (matches TS getAnthropicApiKey + configureApiKeyHeaders):
+            //   ANTHROPIC_API_KEY (x-api-key header)
+            //   ANTHROPIC_AUTH_TOKEN (Authorization: Bearer header)
+            //   apiKeyHelper from settings
+            //   primaryApiKey from global config
+            String credential = null;
+            AuthMode authMode = AuthMode.API_KEY;
+
+            // Check ANTHROPIC_API_KEY first
+            String apiKey = env.get("ANTHROPIC_API_KEY");
+            if (apiKey != null && !apiKey.isBlank()) {
+                credential = apiKey;
+                authMode = AuthMode.API_KEY;
+            }
+
+            // Then check ANTHROPIC_AUTH_TOKEN (Bearer mode)
+            if (credential == null) {
+                String authToken = env.get("ANTHROPIC_AUTH_TOKEN");
+                if (authToken != null && !authToken.isBlank()) {
+                    credential = authToken;
+                    authMode = AuthMode.BEARER_TOKEN;
+                }
+            }
+
+            // Fall back to apiKeyHelper and config file
+            if (credential == null) {
+                var resolver = new com.claudecode.api.auth.ApiKeyResolver();
+                var resolution = resolver.resolve();
+                if (resolution.hasKey()) {
+                    credential = resolution.key();
+                    authMode = AuthMode.API_KEY;
+                }
+            }
+
+            if (credential == null) {
+                System.err.println("No API key found. Configure one of:");
+                System.err.println("  1. env.ANTHROPIC_API_KEY in ~/.claude/settings.json");
+                System.err.println("  2. env.ANTHROPIC_AUTH_TOKEN in ~/.claude/settings.json");
+                System.err.println("  3. ANTHROPIC_API_KEY environment variable");
+                System.err.println("  4. apiKeyHelper in ~/.claude/settings.json");
+                System.err.println("  5. primaryApiKey in ~/.claude.json");
                 return 1;
             }
 
+            // 5. Resolve base URL
+            String baseUrl = env.getOrDefault("ANTHROPIC_BASE_URL", "https://api.anthropic.com");
+
             if (options.isDebug()) {
-                System.err.println("API key resolved from: " + resolution.source());
+                System.err.println("Auth mode: " + authMode);
+                System.err.println("Base URL: " + baseUrl);
+                System.err.println("Credential: " + credential.substring(0, Math.min(8, credential.length())) + "...");
             }
 
-            // 4. Create API client
-            AnthropicDirectProvider provider = new AnthropicDirectProvider(resolution.key());
+            // 6. Create API client
+            AnthropicDirectProvider provider = new AnthropicDirectProvider(
+                    credential, authMode, baseUrl, Map.of());
             ClaudeApiClient apiClient = new ClaudeApiClient(provider, new RetryPolicy(),
                     warning -> System.err.println("[warn] " + warning));
 
-            // 5. Determine initial prompt
+            // 7. Determine initial prompt
             String initialPrompt = options.getMessage();
             if (initialPrompt == null && options.getPositionalArgs() != null
                     && !options.getPositionalArgs().isEmpty()) {
                 initialPrompt = String.join(" ", options.getPositionalArgs());
             }
 
-            // 6. Determine model
+            // 8. Resolve model: CLI --model > settings.json model > default
             String model = options.getModel();
+            if (model == null || model.isBlank()) {
+                model = env.getSettingsModel();
+            }
+            model = ModelResolver.resolve(model);
 
-            // 7. Run pipe mode or interactive mode
+            if (options.isDebug()) {
+                System.err.println("Model: " + model);
+            }
+
+            // 9. Run pipe mode or interactive mode
             if (options.isPipe()) {
                 state.setInteractive(false);
                 return runPipeMode(apiClient, state, model, initialPrompt);
@@ -90,7 +151,6 @@ public class ClaudeCodeRunner {
     private int runPipeMode(ClaudeApiClient apiClient, SessionState state,
                             String model, String initialPrompt) {
         if (initialPrompt == null || initialPrompt.isBlank()) {
-            // Read from stdin
             var pipeMode = new PipeMode();
             initialPrompt = pipeMode.readStdin();
         }
@@ -100,40 +160,31 @@ public class ClaudeCodeRunner {
             return 1;
         }
 
-        // Use the InteractiveRepl in single-shot mode (process one prompt then exit)
-        InteractiveRepl repl = new InteractiveRepl(apiClient, state, model);
-        // For pipe mode, we process the input directly and exit
-        // The REPL's processUserInput handles the API call and output
-        return runSinglePrompt(apiClient, state, model, initialPrompt);
+        return runSinglePrompt(apiClient, model, initialPrompt);
     }
 
     /**
      * Execute a single prompt in pipe mode.
      */
-    private int runSinglePrompt(ClaudeApiClient apiClient, SessionState state,
-                                String model, String prompt) {
+    private int runSinglePrompt(ClaudeApiClient apiClient, String model, String prompt) {
         try {
-            var requestBuilder = new com.claudecode.api.MessageRequestBuilder()
-                    .model(model != null ? model : "claude-sonnet-4-20250514")
-                    .maxTokens(16384);
-
-            var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+            var mapper = new ObjectMapper();
             var userMsg = mapper.createObjectNode();
             userMsg.put("role", "user");
             var content = userMsg.putArray("content");
-            var textBlock = content.addObject();
-            textBlock.put("type", "text");
-            textBlock.put("text", prompt);
-            requestBuilder.addMessage(userMsg);
+            content.addObject().put("type", "text").put("text", prompt);
 
-            var request = requestBuilder.build();
+            var request = new MessageRequestBuilder()
+                    .model(model)
+                    .addMessage(userMsg)
+                    .maxTokens(16384)
+                    .build();
 
             apiClient.streamMessages(request, event -> {
-                if (event instanceof com.claudecode.api.streaming.StreamEvent.ContentBlockDelta delta) {
-                    if ("text_delta".equals(delta.type())) {
-                        System.out.print(delta.text());
-                        System.out.flush();
-                    }
+                if (event instanceof StreamEvent.ContentBlockDelta delta
+                        && "text_delta".equals(delta.type())) {
+                    System.out.print(delta.text());
+                    System.out.flush();
                 }
             });
 
