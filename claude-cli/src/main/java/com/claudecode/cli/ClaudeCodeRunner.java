@@ -10,7 +10,10 @@ import com.claudecode.cli.pipe.PipeMode;
 import com.claudecode.cli.repl.InteractiveRepl;
 import com.claudecode.config.SettingsEnvLoader;
 import com.claudecode.core.model.ModelResolver;
+import com.claudecode.core.tool.ToolRegistry;
 import com.claudecode.session.state.SessionState;
+import com.claudecode.tools.DefaultToolRegistry;
+import com.claudecode.tools.ToolRegistrar;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.nio.file.Path;
@@ -131,9 +134,12 @@ public class ClaudeCodeRunner {
                 return runPipeMode(apiClient, state, model, initialPrompt);
             }
 
-            // Interactive REPL
+            // Interactive REPL — register all built-in tools
             state.setInteractive(true);
-            InteractiveRepl repl = new InteractiveRepl(apiClient, state, model);
+            DefaultToolRegistry toolRegistry = new DefaultToolRegistry();
+            new ToolRegistrar().registerAll(toolRegistry);
+
+            InteractiveRepl repl = new InteractiveRepl(apiClient, state, model, toolRegistry);
             return repl.run(initialPrompt);
 
         } catch (Exception e) {
