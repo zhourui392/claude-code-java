@@ -256,6 +256,12 @@ public class InteractiveRepl {
 
         List<StreamEvent> events = apiClient.streamMessages(request, event -> {
             switch (event) {
+                case StreamEvent.ContentBlockStart blockStart -> {
+                    if (blockStart.block() instanceof ToolUseBlock tu) {
+                        // Show tool call header as it starts streaming
+                        out.println("\u001b[1;36m── " + tu.name() + " ──\u001b[0m");
+                    }
+                }
                 case StreamEvent.ContentBlockDelta delta -> {
                     if ("text_delta".equals(delta.type())) {
                         out.print(delta.text());
